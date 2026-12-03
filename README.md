@@ -1,6 +1,6 @@
 # 🪙 Bot Coin
 
-Bot de economia virtual, previsões com rateio proporcional, duelos 1v1 e partidas livres para servidores do Discord. Desenvolvido em **Python** com **discord.py** e **SQLite** usando transações atômicas (`BEGIN IMMEDIATE`) e componentes interativos persistentes (`Buttons`, `Modals` e `Select Menus`).
+Bot de moedas virtuais, previsões com rateio proporcional, duelos 1v1 e partidas livres para servidores do Discord. Desenvolvido em **Python** com **discord.py** e **SQLite** usando transações atômicas (`BEGIN IMMEDIATE`) e componentes interativos persistentes (`Buttons`, `Modals` e `Select Menus`).
 
 ---
 
@@ -143,3 +143,5 @@ systemctl --user enable --now bot-coin.service
 ## 📝 Licença
 
 Este projeto é de uso livre para estudo e comunidades no Discord.
+
+***Obs.:** Essas moedas são para brincadeiras no discord, não havendo valor simbolico.
