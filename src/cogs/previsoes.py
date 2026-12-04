@@ -1,3 +1,4 @@
+import logging
 import re
 import time
 import discord
@@ -6,6 +7,9 @@ from discord.ext import commands
 from config import CURRENCY_NAME, MAX_OPTIONS
 from database import db, transaction
 from economy import (
+    add_house_balance_in_tx,
+    consume_house_balance_in_tx,
+    get_house_balance,
     get_option_totals,
     get_prediction_options,
     is_owner,
@@ -21,10 +25,20 @@ from views import (
     refresh_prediction_message,
 )
 
+log = logging.getLogger("bot_coin.previsoes")
+
 
 class PrevisoesCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    @app_commands.command(name="banca_casa", description="Mostra o saldo acumulado na banca da casa para próximas apostas")
+    async def banca_casa(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        banca = get_house_balance()
+        await interaction.followup.send(
+            f"🏦 **Banca da Casa:** **{banca} {CURRENCY_NAME}** disponíveis para uso em próximas previsões."
+        )
 
     @app_commands.command(name="criar_previsao", description="Cria uma previsão com 2 a 10 opções e botões")
     @app_commands.describe(
@@ -33,6 +47,7 @@ class PrevisoesCog(commands.Cog):
         opcao_2="Segunda opção",
         opcoes_extras="Opções adicionais separadas por vírgula ou | (ex: Empate, Time C, Time D)",
         duracao_minutos="Minutos até travar automaticamente (0 ou vazio para manual)",
+        injetar_banca="Quantidade da banca da casa para somar ao acumulado da previsão (opcional)",
     )
     async def criar_previsao(
         self,
@@ -42,6 +57,7 @@ class PrevisoesCog(commands.Cog):
         opcao_2: str,
         opcoes_extras: str | None = None,
         duracao_minutos: int | None = None,
+        injetar_banca: int | None = None,
     ):
         if not interaction.guild_id:
             await interaction.response.send_message("Este comando só pode ser usado dentro de um servidor.", ephemeral=True)
@@ -53,29 +69,69 @@ class PrevisoesCog(commands.Cog):
             return
 
         await interaction.response.defer()
-        lock_at = time.time() + (duracao_minutos * 60) if duracao_minutos and duracao_minutos > 0 else None
 
-        with transaction():
-            cur = db.execute(
-                """
-                INSERT INTO predictions (guild_id, channel_id, title, status, created_by, lock_at)
-                VALUES (?, ?, ?, 'ABERTA', ?, ?)
-                """,
-                (interaction.guild_id, interaction.channel_id or 0, titulo.strip(), interaction.user.id, lock_at),
+        try:
+            lock_at = time.time() + (duracao_minutos * 60) if duracao_minutos and duracao_minutos > 0 else None
+            seed_request = max(0, injetar_banca or 0)
+            pred_cols = {row["name"] for row in db.execute("PRAGMA table_info(predictions);").fetchall()}
+            has_legacy_ab = "option_a" in pred_cols and "option_b" in pred_cols
+
+            with transaction():
+                taken_seed = consume_house_balance_in_tx(seed_request) if seed_request > 0 else 0
+                if has_legacy_ab:
+                    cur = db.execute(
+                        """
+                        INSERT INTO predictions (
+                            guild_id, channel_id, title, option_a, option_b, status, created_by, lock_at, house_seed
+                        )
+                        VALUES (?, ?, ?, ?, ?, 'ABERTA', ?, ?, ?)
+                        """,
+                        (
+                            interaction.guild_id,
+                            interaction.channel_id or 0,
+                            titulo.strip(),
+                            opts[0],
+                            opts[1],
+                            interaction.user.id,
+                            lock_at,
+                            taken_seed,
+                        ),
+                    )
+                else:
+                    cur = db.execute(
+                        """
+                        INSERT INTO predictions (guild_id, channel_id, title, status, created_by, lock_at, house_seed)
+                        VALUES (?, ?, ?, 'ABERTA', ?, ?, ?)
+                        """,
+                        (
+                            interaction.guild_id,
+                            interaction.channel_id or 0,
+                            titulo.strip(),
+                            interaction.user.id,
+                            lock_at,
+                            taken_seed,
+                        ),
+                    )
+                pred_id = cur.lastrowid
+                for idx, label in enumerate(opts, start=1):
+                    db.execute(
+                        "INSERT INTO prediction_options (prediction_id, opt_index, label) VALUES (?, ?, ?)",
+                        (pred_id, idx, label),
+                    )
+
+            pred = db.execute("SELECT * FROM predictions WHERE id = ?", (pred_id,)).fetchone()
+            view = PredictionBetView(pred_id, disabled=False)
+            msg = await interaction.followup.send(embed=build_prediction_embed(pred), view=view)
+
+            with transaction():
+                db.execute("UPDATE predictions SET message_id = ? WHERE id = ?", (msg.id, pred_id))
+
+        except Exception as exc:
+            log.exception("Erro ao criar previsão '%s': %s", titulo, exc)
+            await interaction.followup.send(
+                "❌ Não foi possível criar a previsão agora. Confira os logs do bot no terminal.",
+                ephemeral=True,
             )
-            pred_id = cur.lastrowid
-            for idx, label in enumerate(opts, start=1):
-                db.execute(
-                    "INSERT INTO prediction_options (prediction_id, opt_index, label) VALUES (?, ?, ?)",
-                    (pred_id, idx, label),
-                )
-
-        pred = db.execute("SELECT * FROM predictions WHERE id = ?", (pred_id,)).fetchone()
-        view = PredictionBetView(pred_id, disabled=False)
-        msg = await interaction.followup.send(embed=build_prediction_embed(pred), view=view)
-
-        with transaction():
-            db.execute("UPDATE predictions SET message_id = ? WHERE id = ?", (msg.id, pred_id))
 
     @app_commands.command(name="editar_previsao", description="[Dono/Criador] Edita título, opções ou tempo de uma previsão ativa")
     @app_commands.describe(
@@ -129,6 +185,9 @@ class PrevisoesCog(commands.Cog):
                 if novo_status == "TRAVADA":
                     novo_status = "ABERTA"
 
+        pred_cols = {row["name"] for row in db.execute("PRAGMA table_info(predictions);").fetchall()}
+        has_legacy_ab = "option_a" in pred_cols and "option_b" in pred_cols
+
         with transaction():
             if novas_opts:
                 db.execute("DELETE FROM prediction_options WHERE prediction_id = ?", (id_previsao,))
@@ -137,10 +196,21 @@ class PrevisoesCog(commands.Cog):
                         "INSERT INTO prediction_options (prediction_id, opt_index, label) VALUES (?, ?, ?)",
                         (id_previsao, idx, label),
                     )
-            db.execute(
-                "UPDATE predictions SET title = ?, lock_at = ?, status = ? WHERE id = ?",
-                (novo_titulo, novo_lock_at, novo_status, id_previsao),
-            )
+                if has_legacy_ab:
+                    db.execute(
+                        "UPDATE predictions SET title = ?, option_a = ?, option_b = ?, lock_at = ?, status = ? WHERE id = ?",
+                        (novo_titulo, novas_opts[0], novas_opts[1], novo_lock_at, novo_status, id_previsao),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE predictions SET title = ?, lock_at = ?, status = ? WHERE id = ?",
+                        (novo_titulo, novo_lock_at, novo_status, id_previsao),
+                    )
+            else:
+                db.execute(
+                    "UPDATE predictions SET title = ?, lock_at = ?, status = ? WHERE id = ?",
+                    (novo_titulo, novo_lock_at, novo_status, id_previsao),
+                )
 
         view = PredictionBetView(id_previsao, disabled=(novo_status != "ABERTA"))
         await refresh_prediction_message(self.bot, id_previsao, view=view)
@@ -243,7 +313,10 @@ class PrevisoesCog(commands.Cog):
         if vencedor == 0:
             with transaction():
                 for b in all_bets:
-                    update_balance_in_tx(b["user_id"], b["amount"])
+                    if b["user_id"] > 0:
+                        update_balance_in_tx(b["user_id"], b["amount"])
+                if pred["house_seed"] > 0:
+                    add_house_balance_in_tx(pred["house_seed"])
                 db.execute("UPDATE predictions SET status = 'CANCELADA' WHERE id = ?", (id_previsao,))
             await interaction.followup.send(
                 f"🚫 **#{id_previsao} {pred['title']} foi cancelada.** Todas as apostas foram reembolsadas."
@@ -256,42 +329,57 @@ class PrevisoesCog(commands.Cog):
             return
 
         totals = get_option_totals(id_previsao)
-        grand_total = sum(totals.values())
+        seed_extra = int(pred["house_seed"] or 0)
+        grand_total = sum(totals.values()) + seed_extra
         winning_pool = totals.get(vencedor, 0)
         other_pool = grand_total - winning_pool
         winning_label = opts_dict[vencedor]
+        winning_choice_str = str(vencedor)
 
         if winning_pool == 0:
             with transaction():
                 for b in all_bets:
-                    update_balance_in_tx(b["user_id"], b["amount"])
-                db.execute("UPDATE predictions SET status = 'CANCELADA' WHERE id = ?", (id_previsao,))
+                    if b["user_id"] > 0:
+                        record_pred_result_in_tx(b["user_id"], won=False, profit=0)
+                nova_banca = add_house_balance_in_tx(grand_total)
+                db.execute(
+                    "UPDATE predictions SET status = 'ENCERRADA', winner = ? WHERE id = ?",
+                    (winning_choice_str, id_previsao),
+                )
             await interaction.followup.send(
-                f"🚫 **#{id_previsao} cancelada:** ninguém apostou na opção **{vencedor}. {winning_label}**; apostas reembolsadas."
+                f"🏦 **#{id_previsao} {pred['title']} encerrada sem vencedores na opção {vencedor}. {winning_label}!**\n"
+                f"**{grand_total} {CURRENCY_NAME}** foram para a **Banca da Casa** (total na banca: **{nova_banca}**)."
             )
             return
 
         sem_adversario = other_pool == 0
-        winning_choice_str = str(vencedor)
         payout_lines = []
+        distribuido = 0
 
         with transaction():
             for b in all_bets:
+                uid = b["user_id"]
                 if str(b["choice"]) == winning_choice_str:
                     if sem_adversario:
-                        payout = b["amount"]
-                        lucro = 0
+                        payout = b["amount"] + seed_extra
+                        lucro = payout - b["amount"]
                     else:
                         share = b["amount"] / winning_pool
                         payout = int(round(share * grand_total))
                         lucro = payout - b["amount"]
-                    update_balance_in_tx(b["user_id"], payout)
-                    record_pred_result_in_tx(b["user_id"], won=True, profit=lucro)
-                    payout_lines.append(
-                        f"<@{b['user_id']}> apostou **{b['amount']}** → recebeu **{payout} {CURRENCY_NAME}** (`+{lucro}`) • **+1V**"
-                    )
+                    distribuido += payout
+                    if uid > 0:
+                        update_balance_in_tx(uid, payout)
+                        record_pred_result_in_tx(uid, won=True, profit=lucro)
+                        payout_lines.append(
+                            f"<@{uid}> apostou **{b['amount']}** → recebeu **{payout} {CURRENCY_NAME}** (`+{lucro}`) • **+1V**"
+                        )
                 else:
-                    record_pred_result_in_tx(b["user_id"], won=False, profit=0)
+                    if uid > 0:
+                        record_pred_result_in_tx(uid, won=False, profit=0)
+
+            sobra_casa = max(0, grand_total - distribuido)
+            nova_banca = add_house_balance_in_tx(sobra_casa) if sobra_casa > 0 else get_house_balance()
 
             db.execute(
                 "UPDATE predictions SET status = 'ENCERRADA', winner = ? WHERE id = ?",
@@ -299,12 +387,17 @@ class PrevisoesCog(commands.Cog):
             )
 
         multiplier = (grand_total / winning_pool) if not sem_adversario else 1.0
-        nota_lado_vazio = "\n*(Sem apostas nas outras opções: apostas devolvidas e +1 vitória contabilizada)*" if sem_adversario else ""
+        extra_info = []
+        if sem_adversario:
+            extra_info.append("*(Sem apostas nas outras opções: apostas devolvidas e +1 vitória contabilizada)*")
+        if sobra_casa > 0:
+            extra_info.append(f"*(+{sobra_casa} {CURRENCY_NAME} enviados para a Banca da Casa • Total na banca: {nova_banca})*")
+
         embed = discord.Embed(
             title=f"🏆 #{id_previsao} {pred['title']}: Encerrada!",
             description=(
                 f"Resultado Vencedor: **{vencedor}. {winning_label}** (`{multiplier:.2f}x`)\n"
-                f"Acumulado Total Distribuído: **{grand_total} {CURRENCY_NAME}**{nota_lado_vazio}"
+                f"Acumulado Total: **{grand_total} {CURRENCY_NAME}**\n" + "\n".join(extra_info)
             ),
             color=discord.Color.gold(),
         )

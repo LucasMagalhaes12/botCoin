@@ -6,6 +6,7 @@ from config import CURRENCY_NAME, RESCUE_AMOUNT, RESCUE_COOLDOWN_SECONDS
 from database import db, transaction
 from economy import (
     adjust_manual_wins,
+    get_house_balance,
     get_or_create_user,
     is_owner,
     update_balance,
@@ -53,12 +54,16 @@ class PerfilCog(commands.Cog):
     async def ranking(self, interaction: discord.Interaction):
         await interaction.response.defer()
         rows = db.execute("SELECT * FROM users ORDER BY balance DESC").fetchall()
+        banca = get_house_balance()
+
         if not rows:
-            await interaction.followup.send("Nenhum usuário registrado ainda.")
+            await interaction.followup.send(
+                f"Nenhum usuário registrado ainda. 🏦 Banca da Casa: **{banca} {CURRENCY_NAME}**."
+            )
             return
 
-        lines: list[str] = []
-        total_chars = 0
+        lines: list[str] = [f"🏦 **Banca da Casa:** **{banca} {CURRENCY_NAME}**\n"]
+        total_chars = len(lines[0])
         for idx, row in enumerate(rows, start=1):
             duel_losses = row["duel_losses"] or 0
             entry = (
@@ -77,7 +82,7 @@ class PerfilCog(commands.Cog):
             description="\n".join(lines),
             color=discord.Color.gold(),
         )
-        embed.set_footer(text=f"Total de participantes: {len(rows)}")
+        embed.set_footer(text=f"Total de participantes: {len(rows)} • Banca da Casa: {banca} {CURRENCY_NAME}")
         await interaction.followup.send(embed=embed)
 
     @app_commands.command(name="transferir", description="Transfere moedas para outro membro")

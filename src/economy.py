@@ -18,6 +18,34 @@ def get_or_create_user(user_id: int) -> sqlite3.Row:
     return row
 
 
+def get_house_balance() -> int:
+    row = db.execute("SELECT balance FROM house_state WHERE id = 1").fetchone()
+    return int(row["balance"]) if row else 0
+
+
+def add_house_balance_in_tx(delta: int) -> int:
+    row = db.execute("SELECT balance FROM house_state WHERE id = 1").fetchone()
+    current = int(row["balance"]) if row else 0
+    new_bal = max(0, current + delta)
+    db.execute(
+        "INSERT INTO house_state (id, balance) VALUES (1, ?) "
+        "ON CONFLICT(id) DO UPDATE SET balance = excluded.balance",
+        (new_bal,),
+    )
+    return new_bal
+
+
+def consume_house_balance_in_tx(max_amount: int) -> int:
+    """Retira até max_amount da banca da casa e retorna o valor efetivamente retirado."""
+    if max_amount <= 0:
+        return 0
+    current = get_house_balance()
+    taken = min(current, max_amount)
+    if taken > 0:
+        add_house_balance_in_tx(-taken)
+    return taken
+
+
 def is_owner(interaction: discord.Interaction) -> bool:
     user = get_or_create_user(interaction.user.id)
     return int(user["id"]) == DB_OWNER_ID

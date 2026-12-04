@@ -2,9 +2,10 @@ import sqlite3
 from contextlib import contextmanager
 from config import DB_PATH
 
-db = sqlite3.connect(DB_PATH)
+db = sqlite3.connect(DB_PATH, timeout=30.0)
 db.row_factory = sqlite3.Row
 db.execute("PRAGMA foreign_keys = ON;")
+db.execute("PRAGMA busy_timeout = 30000;")
 
 
 @contextmanager
@@ -34,6 +35,13 @@ def init_db() -> None:
             max_profit INTEGER DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS house_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            balance INTEGER NOT NULL DEFAULT 0
+        );
+
+        INSERT OR IGNORE INTO house_state (id, balance) VALUES (1, 0);
+
         CREATE TABLE IF NOT EXISTS predictions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             guild_id INTEGER NOT NULL,
@@ -43,7 +51,8 @@ def init_db() -> None:
             status TEXT NOT NULL DEFAULT 'ABERTA',
             winner TEXT DEFAULT NULL,
             created_by INTEGER NOT NULL,
-            lock_at REAL DEFAULT NULL
+            lock_at REAL DEFAULT NULL,
+            house_seed INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS prediction_options (
@@ -100,9 +109,12 @@ def init_db() -> None:
             ON users (balance DESC);
     """)
 
-    # Garante a coluna duel_losses em bancos já existentes
-    cols = {row["name"] for row in db.execute("PRAGMA table_info(users);").fetchall()}
-    if "duel_losses" not in cols:
+    user_cols = {row["name"] for row in db.execute("PRAGMA table_info(users);").fetchall()}
+    if "duel_losses" not in user_cols:
         db.execute("ALTER TABLE users ADD COLUMN duel_losses INTEGER DEFAULT 0;")
+
+    pred_cols = {row["name"] for row in db.execute("PRAGMA table_info(predictions);").fetchall()}
+    if "house_seed" not in pred_cols:
+        db.execute("ALTER TABLE predictions ADD COLUMN house_seed INTEGER NOT NULL DEFAULT 0;")
 
     db.commit()
